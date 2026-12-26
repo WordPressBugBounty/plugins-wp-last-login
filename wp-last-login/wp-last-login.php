@@ -3,7 +3,7 @@
  * Plugin Name: WP Last Login
  * Plugin URI:  http://en.wp.obenland.it/wp-last-login/#utm_source=wordpress&utm_medium=plugin&utm_campaign=wp-last-login
  * Description: Displays the date of the last login in user lists.
- * Version:     10
+ * Version:     12
  * Author:      Konstantin Obenland
  * Author URI:  http://en.wp.obenland.it/#utm_source=wordpress&utm_medium=plugin&utm_campaign=wp-last-login
  * Text Domain: wp-last-login
@@ -32,6 +32,12 @@ add_action( 'init', 'wpll_load_textdomain' );
  */
 function wpll_wp_login( $user_login ) {
 	$user = get_user_by( 'login', $user_login );
+
+	// The Two Factor plugin is about to ask for the second step, see wpll_two_factor_user_authenticated().
+	if ( has_action( 'wp_login', array( 'Two_Factor_Core', 'wp_login' ) ) && Two_Factor_Core::is_user_using_two_factor( $user->ID ) ) {
+		return;
+	}
+
 	update_user_meta( $user->ID, 'wp-last-login', time() );
 }
 add_action( 'wp_login', 'wpll_wp_login' );
@@ -39,11 +45,7 @@ add_action( 'wp_login', 'wpll_wp_login' );
 /**
  * Update the login timestamp for two-factor authentication.
  *
- * The Two Factor plugin halts execution during the wp_login hook and the above
- * callback is never fired.
- * This callback is fired after the user has been authenticated with 2FA.
- *
- * @see https://github.com/WordPress/two-factor/blob/2b0d9bc964f9d9f7b86eac4eb0c4dbfb43c25c2c/class-two-factor-core.php#L567.
+ * Two Factor ends the request during wp_login to ask for the second step. Users are only logged in from here on.
  *
  * @param WP_User $user The user object.
  */
@@ -319,6 +321,39 @@ add_filter( 'views_users-network', 'wpll_login_filter_links' );
 add_filter( 'views_site-users-network', 'wpll_login_filter_links' );
 
 /**
+ * Returns the meta query clause that finds users by last login.
+ *
+ * @since 12
+ *
+ * @param int|string $filter Number of days since the last login, or 'none' for users without a recorded login.
+ * @return array
+ */
+function wpll_get_last_login_clause( $filter ) {
+	if ( 'none' === $filter ) {
+		return array(
+			'relation' => 'OR',
+			array(
+				'key'     => 'wp-last-login',
+				'compare' => 'NOT EXISTS',
+			),
+			array(
+				'key'   => 'wp-last-login',
+				'value' => 0,
+				'type'  => 'NUMERIC',
+			),
+		);
+	}
+
+	// Starts at 1, because 0 means that no login was recorded.
+	return array(
+		'key'     => 'wp-last-login',
+		'value'   => array( 1, time() - $filter * DAY_IN_SECONDS ),
+		'compare' => 'BETWEEN',
+		'type'    => 'NUMERIC',
+	);
+}
+
+/**
  * Limits the user list to the selected last login filter.
  *
  * @since 10
@@ -332,36 +367,187 @@ function wpll_filter_users_by_last_login( $args ) {
 		return $args;
 	}
 
-	if ( 'none' === $selected ) {
-		$clause = array(
-			'relation' => 'OR',
-			array(
-				'key'     => 'wp-last-login',
-				'compare' => 'NOT EXISTS',
-			),
-			array(
-				'key'   => 'wp-last-login',
-				'value' => 0,
-				'type'  => 'NUMERIC',
-			),
-		);
-
-		// These users all tie on last login, and sorting by it would multiply the joined meta rows.
-		if ( isset( $args['orderby'] ) && 'wp-last-login' === $args['orderby'] ) {
-			$args['orderby'] = 'login';
-		}
-	} else {
-		// Starts at 1, because 0 means that no login was recorded.
-		$clause = array(
-			'key'     => 'wp-last-login',
-			'value'   => array( 1, time() - $selected * DAY_IN_SECONDS ),
-			'compare' => 'BETWEEN',
-			'type'    => 'NUMERIC',
-		);
+	// Users without a recorded login all tie on last login, and sorting by it would multiply the joined meta rows.
+	if ( 'none' === $selected && isset( $args['orderby'] ) && 'wp-last-login' === $args['orderby'] ) {
+		$args['orderby'] = 'login';
 	}
 
-	$args['meta_query'] = array( $args['meta_query'] ?? array(), $clause ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+	$args['meta_query'] = array( $args['meta_query'] ?? array(), wpll_get_last_login_clause( $selected ) ); // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
 
 	return $args;
 }
 add_filter( 'users_list_table_query_args', 'wpll_filter_users_by_last_login' );
+
+/**
+ * Registers the ability to list users by last login.
+ *
+ * The Abilities API was added in WordPress 6.9. Older versions never run this.
+ *
+ * @since 12
+ */
+function wpll_register_ability() {
+	wp_register_ability(
+		'wp-last-login/get-users',
+		array(
+			'label'               => 'Get users by last login',
+			'description'         => 'Lists users with the time of their last login, for example to find accounts nobody has used for months. Users without a recorded login are listed separately, because they may have logged in before the plugin was activated.',
+			'category'            => 'user',
+			'input_schema'        => array(
+				'type'                 => 'object',
+				'properties'           => array(
+					'inactive_days' => array(
+						'type'        => 'integer',
+						'description' => 'Only list users whose last login is at least this many days ago.',
+						'minimum'     => 0,
+						'default'     => 0,
+					),
+					'without_login' => array(
+						'type'        => 'boolean',
+						'description' => 'List the users without a recorded login instead, sorted by username. Ignores inactive_days and order.',
+						'default'     => false,
+					),
+					'network'       => array(
+						'type'        => 'boolean',
+						'description' => 'List the users of the entire multisite network instead of those of the current site.',
+						'default'     => false,
+					),
+					'order'         => array(
+						'type'        => 'string',
+						'description' => 'Whether the oldest (asc) or the most recent login (desc) comes first.',
+						'enum'        => array( 'asc', 'desc' ),
+						'default'     => 'desc',
+					),
+					'page'          => array(
+						'type'        => 'integer',
+						'description' => 'The page of results to return.',
+						'minimum'     => 1,
+						'default'     => 1,
+					),
+					'per_page'      => array(
+						'type'        => 'integer',
+						'description' => 'The number of users per page.',
+						'minimum'     => 1,
+						'maximum'     => 100,
+						'default'     => 20,
+					),
+				),
+				'additionalProperties' => false,
+				'default'              => array(),
+			),
+			'output_schema'       => array(
+				'type'       => 'object',
+				'properties' => array(
+					'total' => array(
+						'type'        => 'integer',
+						'description' => 'The number of matching users on all pages.',
+					),
+					'users' => array(
+						'type'        => 'array',
+						'description' => 'The matching users on this page.',
+						'items'       => array(
+							'type'       => 'object',
+							'properties' => array(
+								'user_id'      => array(
+									'type'        => 'integer',
+									'description' => 'The ID of the user.',
+								),
+								'username'     => array(
+									'type'        => 'string',
+									'description' => 'The name the user logs in with.',
+								),
+								'display_name' => array(
+									'type'        => 'string',
+									'description' => 'The name shown for the user.',
+								),
+								'roles'        => array(
+									'type'        => 'array',
+									'description' => 'The roles of the user on the current site.',
+									'items'       => array( 'type' => 'string' ),
+								),
+								'last_login'   => array(
+									'type'        => array( 'string', 'null' ),
+									'format'      => 'date-time',
+									'description' => 'When the user last logged in, or null if no login was recorded.',
+								),
+							),
+							'required'   => array( 'user_id', 'username', 'display_name', 'roles', 'last_login' ),
+						),
+					),
+				),
+				'required'   => array( 'total', 'users' ),
+			),
+			'permission_callback' => 'wpll_ability_permission',
+			'execute_callback'    => 'wpll_ability_get_users',
+			'meta'                => array(
+				'show_in_rest' => true,
+				'public'       => true,
+				// MCP adapter versions before 0.6 ignore the general flag above.
+				'mcp'          => array( 'public' => true ),
+				'annotations'  => array(
+					'readonly'    => true,
+					'destructive' => false,
+					'idempotent'  => true,
+				),
+			),
+		)
+	);
+}
+add_action( 'wp_abilities_api_init', 'wpll_register_ability' );
+
+/**
+ * Checks whether the current user can list users by last login.
+ *
+ * @since 12
+ *
+ * @param array $input The ability's input.
+ * @return bool
+ */
+function wpll_ability_permission( $input ) {
+	/** This filter is documented in wp-last-login.php */
+	return current_user_can( rest_sanitize_boolean( $input['network'] ?? false ) ? 'manage_network_users' : 'list_users' ) && apply_filters( 'wpll_current_user_can', true );
+}
+
+/**
+ * Lists users by last login.
+ *
+ * @since 12
+ *
+ * @param array $input The ability's input.
+ * @return array Total number of matching users, and the users on the requested page.
+ */
+function wpll_ability_get_users( $input ) {
+	// Before WordPress 7.1, REST requests pass on "false" as a string.
+	$without_login = rest_sanitize_boolean( $input['without_login'] ?? false );
+	$order         = $input['order'] ?? 'desc';
+
+	$query = new WP_User_Query(
+		array(
+			'blog_id'    => rest_sanitize_boolean( $input['network'] ?? false ) ? 0 : get_current_blog_id(),
+			'fields'     => 'all_with_meta',
+			'number'     => $input['per_page'] ?? 20,
+			'paged'      => $input['page'] ?? 1,
+			'meta_query' => array( 'last_login' => wpll_get_last_login_clause( $without_login ? 'none' : $input['inactive_days'] ?? 0 ) ), // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
+			'orderby'    => $without_login ? array( 'login' => 'asc' ) : array(
+				'last_login' => $order,
+				'ID'         => $order,
+			),
+		)
+	);
+
+	$users = array();
+	foreach ( $query->get_results() as $user ) {
+		$last_login = (int) get_user_meta( $user->ID, 'wp-last-login', true );
+		$users[]    = array(
+			'user_id'      => $user->ID,
+			'username'     => $user->user_login,
+			'display_name' => $user->display_name,
+			'roles'        => array_values( $user->roles ),
+			'last_login'   => $last_login ? wp_date( 'c', $last_login ) : null,
+		);
+	}
+
+	return array(
+		'total' => $query->get_total(),
+		'users' => $users,
+	);
+}
